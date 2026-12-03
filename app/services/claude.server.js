@@ -1,6 +1,11 @@
 // app/services/claude.server.js
 /**
- * Claude Service — v5.2 (19 Nov 2026)
+ * Claude Service — v5.3 (3 Dec 2026)
+ *
+ * CHANGES (v5.3):
+ *   - The chat model is a setting (CHAT_MODEL, default claude-sonnet-5). If that model is ever
+ *     retired, the chat switches to CHAT_FALLBACK_MODEL (default claude-sonnet-5-5) instead of
+ *     failing every message.
  *
  * CHANGES (v5.2):
  *   - Several read-only tool calls in one reply (two catalog searches) run in parallel;
@@ -51,6 +56,18 @@ const READ_ONLY_TOOL = /^(?:search|lookup|get|list)_/i;
 // Turned off for the rest of the process if the API ever rejects the extras.
 let useExtras = CHAT_EFFORT !== "off";
 
+// Chat model. Models are retired over time: set CHAT_MODEL on Railway to move to a newer one
+// without a code change. If the configured model is gone (404), the chat switches to
+// CHAT_FALLBACK_MODEL instead of failing every message, and logs it loudly.
+const CHAT_MODEL = String(process.env.CHAT_MODEL || "claude-sonnet-5").trim();
+const CHAT_FALLBACK_MODEL = String(process.env.CHAT_FALLBACK_MODEL || "claude-sonnet-5-5").trim();
+let activeModel = CHAT_MODEL;
+
+/** A 404 about the model itself (retired or unknown id), not some other missing resource. */
+function isRetiredModelError(err) {
+  return err instanceof Anthropic.NotFoundError || (err?.status === 404 && /model/i.test(err?.message || ""));
+}
+
 /**
  * Tools in a fixed order with unique names. MCP servers connect in parallel and append in
  * whatever order they answer, which changed the cached prefix on every request; a duplicate
@@ -82,7 +99,7 @@ export function createClaudeService() {
       try {
         const systemPrompt = getSystemPrompt(promptType);
 
-        // Model: claude-sonnet-5.
+        // Model: CHAT_MODEL (default claude-sonnet-5), see the top of this file.
         // Sonnet (not Haiku) is intentional here. The chat orchestrates
         // multi-step tool use (MCP catalog search, cart updates) and must
         // recover from low-confidence search results (e.g. wrong-category
@@ -93,31 +110,30 @@ export function createClaudeService() {
         // Query-rewriting (query-intelligence.server.js) deliberately uses
         // Haiku — that task is single-shot and ~20-token output, where
         // Haiku's latency/cost wins matter and Sonnet wouldn't help.
-        const baseParams = {
-          model: "claude-sonnet-5",
-          // Thinking tokens count toward this cap; 4096 cut long advisory replies short.
-          max_tokens: 16000,
-          system: systemPrompt,
-          messages,
-          stream: true,
-        };
-
         const toolList = sortedUniqueTools(tools);
-        if (toolList.length > 0) baseParams.tools = toolList;
 
         // Optional extras: prompt caching (the system prompt + ~17 tool schemas are re-sent on
         // every call, up to 6 per turn) and a lower effort (shorter silent pause before the
-        // first word). If the API ever rejects them, the call is retried once without them.
-        const apiParams = useExtras
-          ? {
-              ...baseParams,
-              system: [{ type: "text", text: systemPrompt, cache_control: { type: "ephemeral" } }],
-              cache_control: { type: "ephemeral" },
-              output_config: { effort: CHAT_EFFORT },
-            }
-          : baseParams;
-
-        console.log(`[Claude] Calling API | model=${apiParams.model} | messages=${messages.length} | tools=${toolList.length}${useExtras ? ` | effort=${CHAT_EFFORT}` : ""}`);
+        // first word). If the API ever rejects them, the call is retried without them.
+        const buildParams = () => {
+          const base = {
+            model: activeModel,
+            // Thinking tokens count toward this cap; 4096 cut long advisory replies short.
+            max_tokens: 16000,
+            system: systemPrompt,
+            messages,
+            stream: true,
+            ...(toolList.length > 0 ? { tools: toolList } : {}),
+          };
+          return useExtras
+            ? {
+                ...base,
+                system: [{ type: "text", text: systemPrompt, cache_control: { type: "ephemeral" } }],
+                cache_control: { type: "ephemeral" },
+                output_config: { effort: CHAT_EFFORT },
+              }
+            : base;
+        };
 
         let streamedText = false;
         const run = (params) => {
@@ -132,19 +148,30 @@ export function createClaudeService() {
           return stream.finalMessage();
         };
 
+        // At most three tries, only before any text has reached the shopper:
+        //   - the model was retired (404) → switch to CHAT_FALLBACK_MODEL for the rest of the process;
+        //   - caching/effort rejected (400) → drop them for the rest of the process.
         let finalMessage;
-        try {
-          finalMessage = await run(apiParams);
-        } catch (firstErr) {
-          const retryable =
-            apiParams !== baseParams &&
-            !streamedText &&
-            firstErr instanceof Anthropic.BadRequestError &&
-            !/credit balance/i.test(firstErr.message || "");
-          if (!retryable) throw firstErr;
-          useExtras = false;
-          console.error(`[Claude] Request rejected with caching/effort (${firstErr.message}) — retrying without them; set CHAT_EFFORT=off to stop sending them`);
-          finalMessage = await run(baseParams);
+        for (let attempt = 1; ; attempt++) {
+          const params = buildParams();
+          console.log(`[Claude] Calling API | model=${params.model} | messages=${messages.length} | tools=${toolList.length}${useExtras ? ` | effort=${CHAT_EFFORT}` : ""}`);
+          try {
+            finalMessage = await run(params);
+            break;
+          } catch (err) {
+            if (streamedText || attempt >= 3) throw err;
+            if (isRetiredModelError(err) && activeModel !== CHAT_FALLBACK_MODEL) {
+              console.error(`[Claude] Model "${activeModel}" is not available (${err.message}) — switching to "${CHAT_FALLBACK_MODEL}". Set CHAT_MODEL to a current model.`);
+              activeModel = CHAT_FALLBACK_MODEL;
+              continue;
+            }
+            if (useExtras && err instanceof Anthropic.BadRequestError && !/credit balance/i.test(err.message || "")) {
+              useExtras = false;
+              console.error(`[Claude] Request rejected with caching/effort (${err.message}) — retrying without them; set CHAT_EFFORT=off to stop sending them`);
+              continue;
+            }
+            throw err;
+          }
         }
 
         const currentMessage = {
