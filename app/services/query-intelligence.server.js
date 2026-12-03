@@ -233,6 +233,10 @@ export function looksLikeRefinement(msg) {
   return false;
 }
 
+// Query-rewrite model. Set QUERY_INTEL_MODEL on Railway when this one is retired; until then a
+// missing model only means searches use the customer's own words.
+const QUERY_INTEL_MODEL = String(process.env.QUERY_INTEL_MODEL || 'claude-haiku-4-5-20251001').trim();
+
 let _client = null;
 let _clientKey = null;
 function getClient(apiKey) {
@@ -313,7 +317,7 @@ export async function rewriteQueryForSearch(userMessage, conversationContext = [
       : `User message: "${trimmed}"`;
 
     const response = await client.messages.create({
-      model: 'claude-haiku-4-5-20251001',
+      model: QUERY_INTEL_MODEL,
       max_tokens: 150,
       system: SYSTEM_PROMPT,
       messages: [{ role: 'user', content: userContent }],
@@ -360,7 +364,12 @@ export async function rewriteQueryForSearch(userMessage, conversationContext = [
 
     return result;
   } catch (err) {
-    console.warn(`[QueryIntel] Rewrite failed: ${err.message} — using original`);
+    if (err?.status === 404) {
+      // The model was retired: search keeps working with the customer's own words.
+      console.error(`[QueryIntel] Model "${QUERY_INTEL_MODEL}" is not available — searches run without the rewrite. Set QUERY_INTEL_MODEL to a current Haiku model.`);
+    } else {
+      console.warn(`[QueryIntel] Rewrite failed: ${err.message} — using original`);
+    }
     return { query: trimmed, skip: false, reason: 'api_error' };
   }
 }
